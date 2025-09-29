@@ -1,0 +1,287 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Oculus/WebXR • v14 • 좌/우 명도·채도 + 확실한 점찍기</title>
+<script type="importmap">
+{ "imports": {
+  "three":"https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js",
+  "three/addons/":"https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/"
+}}
+</script>
+<style>
+  html,body{margin:0;height:100%;overflow:hidden;background:#000;font-family:system-ui,-apple-system,Segoe UI,Roboto,"Noto Sans KR",sans-serif}
+  #hud{position:fixed;left:16px;top:16px;z-index:20;background:rgba(0,0,0,.85);color:#fff;border:1px solid rgba(255,255,255,.14);
+       border-radius:12px;padding:12px;min-width:420px}
+  #hud h3{margin:0 0 8px;color:#82d0ff;font-size:15px}
+  .row{display:flex;align-items:center;gap:8px;margin:6px 0;flex-wrap:wrap}
+  label{font-size:12px;white-space:nowrap}
+  input[type=range]{width:220px}
+  .pill{display:inline-block;padding:2px 8px;border-radius:999px;background:rgba(255,255,255,.1);font-size:12px}
+  button{appearance:none;border:0;border-radius:8px;padding:6px 10px;color:#fff;background:#3a86ff;cursor:pointer}
+  button.ghost{background:#555}
+  #dbg{position:fixed;left:16px;top:230px;color:#b3e5c1;z-index:19;font:12px/1.5 ui-monospace,Menlo,Consolas,monospace;
+       background:rgba(0,0,0,.45);padding:8px 10px;border-radius:8px;min-width:420px}
+  #seedCanvas{position:fixed;inset:0;display:block;z-index:10;touch-action:none;cursor:crosshair;pointer-events:auto}
+  #stage{position:fixed;inset:0;z-index:0}
+</style>
+</head>
+<body>
+  <div id="hud">
+    <h3>Oculus/WebXR · 좌/우 명도·채도 개별 (v14)</h3>
+    <div class="row">시드: <span id="seedVal" class="pill">없음</span> · 점 <span id="ptCount" class="pill">0/7</span> · 클릭: <span id="clickPos" class="pill">-</span></div>
+
+    <div class="row">
+      <button id="startBtn">시작</button>
+      <button id="forceBtn" class="ghost">강제 스폰</button>
+      <button id="stopBtn" class="ghost">중지</button>
+      <button id="resetBtn" class="ghost">리셋</button>
+      <button id="enterVR">Enter VR</button>
+    </div>
+
+    <div class="row"><label>수명(초): <span id="speedVal" class="pill">3.0</span></label>
+      <input id="speed" type="range" min="1" max="10" step="0.5" value="3"></div>
+    <div class="row"><label>스폰주기(ms): <span id="freqVal" class="pill">700</span></label>
+      <input id="freq" type="range" min="100" max="3000" step="50" value="700"></div>
+    <div class="row"><label>동시 스폰: <span id="densVal" class="pill">3</span></label>
+      <input id="dens" type="range" min="1" max="8" step="1" value="3"></div>
+
+    <hr style="border:none;border-top:1px solid rgba(255,255,255,.12)">
+
+    <div class="row"><label>좌안 명도: <span id="lightLVal" class="pill">140%</span></label>
+      <input id="lightL" type="range" min="60" max="200" step="5" value="140"></div>
+    <div class="row"><label>우안 명도: <span id="lightRVal" class="pill">90%</span></label>
+      <input id="lightR" type="range" min="60" max="200" step="5" value="90"></div>
+    <div class="row"><label>좌안 채도: <span id="satLVal" class="pill">160%</span></label>
+      <input id="satL" type="range" min="50" max="280" step="5" value="160"></div>
+    <div class="row"><label>우안 채도: <span id="satRVal" class="pill">100%</span></label>
+      <input id="satR" type="range" min="50" max="280" step="5" value="100"></div>
+
+    <div class="row">
+      <label><input type="radio" name="mode" value="bias" checked> 가중치 모드</label>
+      <label><input type="radio" name="mode" value="viewL"> 좌안만 보기</label>
+      <label><input type="radio" name="mode" value="viewR"> 우안만 보기</label>
+    </div>
+  </div>
+
+  <div id="dbg">[READY] 화면 아무 데나 클릭해서 점 7개를 찍으세요. (시작 누르면 캔버스가 숨겨집니다)</div>
+  <canvas id="seedCanvas"></canvas>
+  <div id="stage"></div>
+
+  <!-- A. 시드/점찍기 -->
+  <script>
+  (function(){
+    const $=id=>document.getElementById(id);
+    const can=$('seedCanvas'), ctx=can.getContext('2d'), dbg=$('dbg'), clk=$('clickPos');
+    const MAXPTS=7;
+    const state={points:[], seed:null, palette:[], running:false};
+
+    function fit(){ can.width=window.innerWidth; can.height=window.innerHeight; draw(); }
+    window.addEventListener('resize', fit); fit();
+
+    function hslToHex(h,s,l){
+      const c=(1-Math.abs(2*l-1))*s, hp=((h%360)+360)%360/60, x=c*(1-Math.abs(hp%2-1));
+      let r=0,g=0,b=0;
+      if(hp<1){r=c;g=x;} else if(hp<2){r=x;g=c;} else if(hp<3){g=c;b=x;}
+      else if(hp<4){g=x;b=c;} else if(hp<5){r=x;b=c;} else {r=c;b=x;}
+      const m=l-c/2; r=Math.round((r+m)*255); g=Math.round((g+m)*255); b=Math.round((b+m)*255);
+      return "#"+((1<<24)+(r<<16)+(g<<8)+b).toString(16).slice(1);
+    }
+    function mulberry32(a){return function(){let t=a+=0x6D2B79F5;t=Math.imul(t^(t>>>15),t|1);t^=t+Math.imul(t^(t>>>7),t|61);return ((t^(t>>>14))>>>0)/4294967296;};}
+    function computeSeed(){ let s=0; state.points.forEach((p,i)=>{ s^=(((p.x|0)+(p.y|0))<<(i%24)); }); return (s>>>0)||0xA5A5A5A5; }
+
+    function buildPalette(forceRandom=false){
+      state.seed = (forceRandom && state.points.length<MAXPTS)?((Math.random()*0xffffffff)>>>0):computeSeed();
+      $('seedVal').textContent = state.seed ?? '없음';
+      const rng=mulberry32(state.seed||0xA5A5A5A5), base=Math.floor(rng()*360);
+      const N=220; const arr=[];
+      for(let i=0;i<N;i++){
+        const h=(base+i*(360/N)+(rng()*2-1)*10+360)%360;
+        const s=Math.max(0.65,Math.min(0.9,0.65+rng()*0.25));
+        const l=Math.max(0.78,Math.min(0.88,0.78+rng()*0.10));
+        arr.push(hslToHex(h,s,l));
+      }
+      state.palette=arr; dbg.textContent=`[SEED] 팔레트 ${N}색 생성`;
+    }
+
+    function draw(){
+      ctx.clearRect(0,0,can.width,can.height);
+      ctx.fillStyle="#ffee66";
+      for(const p of state.points){ ctx.beginPath(); ctx.arc(p.x,p.y,6,0,Math.PI*2); ctx.fill(); }
+      if(state.points.length===MAXPTS){
+        ctx.strokeStyle="#ffeb3b"; ctx.lineWidth=2; let idx=0;
+        ctx.beginPath(); ctx.moveTo(state.points[idx].x,state.points[idx].y);
+        for(let k=0;k<MAXPTS;k++){ idx=(idx+2)%MAXPTS; ctx.lineTo(state.points[idx].x,state.points[idx].y); }
+        ctx.closePath(); ctx.stroke();
+      }
+    }
+    function rel(e){
+      const r=can.getBoundingClientRect(); const p=(e.touches?e.touches[0]:e);
+      return {x:p.clientX-r.left, y:p.clientY-r.top};
+    }
+    let lock=0, last={x:-1e9,y:-1e9};
+    function addPoint(p){
+      const dx=p.x-last.x, dy=p.y-last.y; if(dx*dx+dy*dy<25) return;
+      if(state.points.length>=MAXPTS) return;
+      state.points.push(p); last=p; $('ptCount').textContent=state.points.length+'/'+MAXPTS; draw();
+      if(state.points.length===MAXPTS) buildPalette();
+    }
+    function onDown(e){
+      if(can.style.display==='none') return;
+      const now=performance.now(); if(now<lock) return; lock=now+80;
+      const p=rel(e); clk.textContent=`${p.x|0},${p.y|0}`; addPoint(p); e.preventDefault?.();
+    }
+    // 클릭이 확실히 잡히도록 포인터/마우스/터치 모두 바인딩
+    ['pointerdown','mousedown','touchstart','click'].forEach(ev=>can.addEventListener(ev,onDown,{passive:false}));
+
+    // 컨트롤 바인딩
+    function bindVal(id, fmt=(v)=>v){ const el=$(id), label=$(id+'Val'); const f=()=>label.textContent=fmt(el.value); el.addEventListener('input',f); el.addEventListener('change',f); f(); return el; }
+    const speed=$('speed'), freq=$('freq'), dens=$('dens');
+    const lightL=bindVal('lightL',v=>v+'%'), lightR=bindVal('lightR',v=>v+'%');
+    const satL=bindVal('satL',v=>v+'%'),   satR=bindVal('satR',v=>v+'%');
+    const modeVal=()=> (Array.from(document.querySelectorAll('input[name="mode"]')).find(r=>r.checked)?.value||'bias');
+
+    function ensureReady(){
+      if(!state.palette.length) buildPalette(true);
+      state.running=true; can.style.display='block'; // 시작 전 점 찍기 보장
+    }
+    $('startBtn').onclick=()=>{ ensureReady(); can.style.display='none'; window.dispatchEvent(new CustomEvent('app:start')); };
+    $('forceBtn').onclick=()=> window.dispatchEvent(new CustomEvent('app:force'));
+    $('stopBtn').onclick =()=>{ state.running=false; dbg.textContent='[STOP]'; };
+    $('resetBtn').onclick=()=>{ state.running=false; state.seed=null; state.palette=[]; state.points=[];
+      $('ptCount').textContent='0/7'; $('seedVal').textContent='없음'; can.style.display='block'; fit(); dbg.textContent='[RESET] 다시 점을 찍어주세요'; };
+
+    window.AppXR={state,ui:{speed,freq,dens,lightL,lightR,satL,satR,modeVal}, buildPalette};
+  })();
+  </script>
+
+  <!-- B. 렌더(셰이더로 per-eye 밝기/채도) -->
+  <script type="module">
+  import * as THREE from 'three';
+  import { VRButton } from 'three/addons/webxr/VRButton.js';
+
+  const { state, ui, buildPalette } = window.AppXR;
+  const { speed, freq, dens, lightL, lightR, satL, satR, modeVal } = ui;
+
+  const stage=document.getElementById('stage');
+  const renderer=new THREE.WebGLRenderer({antialias:true, alpha:false});
+  renderer.setPixelRatio(Math.min(devicePixelRatio||1, 1.6));
+  renderer.setSize(innerWidth,innerHeight);
+  renderer.outputColorSpace=THREE.SRGBColorSpace;
+  renderer.toneMapping=THREE.ACESFilmicToneMapping;
+  renderer.toneMappingExposure=1.0;
+  renderer.xr.enabled=true; renderer.xr.setReferenceSpaceType('local-floor');
+  stage.appendChild(renderer.domElement);
+
+  const scene=new THREE.Scene(); scene.background=new THREE.Color(0x000000);
+  const cam=new THREE.PerspectiveCamera(55,innerWidth/innerHeight,0.1,2000); cam.position.set(0,1.45,4); scene.add(cam);
+
+  scene.add(new THREE.AmbientLight(0xffffff,0.55));
+  const hemi=new THREE.HemisphereLight(0xffffff,0x24304a,0.85); scene.add(hemi);
+  const dir=new THREE.DirectionalLight(0xffffff,1.05); dir.position.set(2.2,4.0,2.8); scene.add(dir);
+
+  const group=new THREE.Group(); scene.add(group);
+  let cubes=[];
+
+  function mulberry32(a){return function(){let t=a+=0x6D2B79F5;t=Math.imul(t^(t>>>15),t|1);t^=t+Math.imul(t^(t>>>7),t|61);return ((t^(t>>>14))>>>0)/4294967296;};}
+  function colorFromPalette(rng){ return new THREE.Color(state.palette[Math.floor(rng()*state.palette.length)]||'#ffffff'); }
+
+  function makeMat(color){
+    const m=new THREE.MeshStandardMaterial({ color, metalness:0.04, roughness:0.42, transparent:true, opacity:1.0,
+      emissive:color.clone().multiplyScalar(0.06), emissiveIntensity:0.22 });
+    m.onBeforeCompile=(shader)=>{
+      shader.uniforms.uSat  ={value:1.6};
+      shader.uniforms.uGain ={value:1.4};
+      m.userData.shader=shader;
+      shader.fragmentShader=shader.fragmentShader.replace('gl_FragColor = vec4( outgoingLight, diffuseColor.a );',`
+        float luma = dot(outgoingLight, vec3(0.299,0.587,0.114));
+        vec3 satcol = mix(vec3(luma), outgoingLight, uSat);
+        satcol *= uGain;
+        gl_FragColor = vec4(satcol, diffuseColor.a);
+      `);
+    };
+    m.customProgramCacheKey=()=>'satgain_v14';
+    return m;
+  }
+
+  function createBox(rng){
+    const g=new THREE.BoxGeometry(1.0+rng()*1.6,1.0+rng()*1.6,1.0+rng()*2.0);
+    const mesh=new THREE.Mesh(g, makeMat(colorFromPalette(rng)));
+
+    const zStart=-18-rng()*8, xStart=(rng()-0.5)*3.2, yStart=(rng()-0.5)*2.2;
+    mesh.position.set(xStart,yStart,zStart);
+    mesh.rotation.set(rng()*Math.PI, rng()*Math.PI, rng()*Math.PI);
+
+    const life=Number(speed.value), zEnd=3.0, velZ=(zEnd - zStart)/Math.max(life,0.5);
+    const velX=(rng()*0.14-0.07), swayA=0.05+rng()*0.09, swayHz=0.45+rng()*0.6;
+
+    let leftUUID=null, rightUUID=null;
+    mesh.onBeforeRender=(renderer,scene,camera)=>{
+      const Ls=Math.max(0,Number(satL.value))/100, Rs=Math.max(0,Number(satR.value))/100;
+      const Lg=Math.max(0.2,Number(lightL.value))/100, Rg=Math.max(0.2,Number(lightR.value))/100;
+      let useS=1.0, useG=1.0;
+      if(renderer.xr.isPresenting){
+        const xrCam=renderer.xr.getCamera(cam);
+        leftUUID  = leftUUID  || (xrCam.cameras[0]?.uuid||null);
+        rightUUID = rightUUID || (xrCam.cameras[1]?.uuid||null);
+        const isLeft=(camera.uuid===leftUUID);
+        const mode=modeVal();
+        if(mode==='viewL'){ useS=Ls; useG=Lg; }
+        else if(mode==='viewR'){ useS=Rs; useG=Rg; }
+        else { useS=isLeft?Ls:Rs; useG=isLeft?Lg:Rg; }
+      } else { useS=Ls; useG=Lg; }
+      const sh=mesh.material.userData.shader; if(sh){ sh.uniforms.uSat.value=useS; sh.uniforms.uGain.value=useG; }
+    };
+
+    mesh.userData={zEnd,velZ,velX,yBase:yStart,swayA,swayHz,phase:rng()*Math.PI*2,dieAt:performance.now()+life*1000,lifeTotal:life*1000};
+    group.add(mesh); cubes.push(mesh);
+  }
+
+  function spawn(now, mul=1){
+    if(!state.running || !state.palette.length) return;
+    const base=(state.seed^(now|0))>>>0; const rng=mulberry32(base);
+    const n=Number(ui.dens.value)*mul; for(let i=0;i<n;i++) createBox(rng);
+  }
+
+  // 시작/강제/VR
+  window.addEventListener('app:start', ()=>{ spawn(performance.now(),4); lastSpawn=performance.now()-Number(ui.freq.value); });
+  window.addEventListener('app:force', ()=> spawn(performance.now(),4));
+  renderer.xr.addEventListener('sessionstart', ()=>{
+    if(!state.palette.length) buildPalette(true);
+    state.running=true; document.getElementById('seedCanvas').style.display='none';
+    spawn(performance.now(),4); lastSpawn=performance.now()-Number(ui.freq.value);
+  });
+
+  let prev=performance.now(), lastSpawn=0;
+  function loop(now){
+    const dt=Math.min((now-prev)/1000,0.05); prev=now;
+    if(state.running && now-lastSpawn>=Number(ui.freq.value)){ spawn(now,1); lastSpawn=now; }
+    if(state.running && state.palette.length && cubes.length===0){ spawn(now,2); }
+
+    const t=performance.now();
+    for(let i=cubes.length-1;i>=0;i--){
+      const m=cubes[i], u=m.userData;
+      m.rotation.x += 0.52*dt; m.rotation.y += 0.46*dt;
+      u.phase += dt*2*Math.PI*u.swayHz;
+      m.position.z += u.velZ*dt; m.position.x += u.velX*dt; m.position.y = u.yBase + Math.sin(u.phase)*u.swayA;
+      let alpha=THREE.MathUtils.clamp((u.dieAt - t)/u.lifeTotal,0,1);
+      if(m.position.z>=u.zEnd){ alpha *= (1 - THREE.MathUtils.clamp((m.position.z - u.zEnd)/0.8,0,1)); }
+      m.material.opacity=alpha;
+      if(alpha<=0.01 || t>=u.dieAt || m.position.z>u.zEnd+1.0){ group.remove(m); m.geometry.dispose(); m.material.dispose(); cubes.splice(i,1); }
+    }
+
+    renderer.render(scene, cam);
+    document.getElementById('dbg').textContent=`[${renderer.xr.isPresenting?'XR':'MONO'}] cubes=${cubes.length}`;
+  }
+  renderer.setAnimationLoop(loop);
+
+  window.addEventListener('resize', ()=>{ renderer.setSize(innerWidth,innerHeight,false); cam.aspect=innerWidth/innerHeight; cam.updateProjectionMatrix(); });
+
+  const vrBtn = VRButton.createButton(renderer);
+  vrBtn.style.position='fixed'; vrBtn.style.right='16px'; vrBtn.style.top='16px'; vrBtn.style.zIndex='30';
+  document.body.appendChild(vrBtn);
+  document.getElementById('enterVR').onclick = ()=> vrBtn.click();
+  </script>
+</body>
+</html>
